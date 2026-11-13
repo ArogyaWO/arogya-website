@@ -1,0 +1,6 @@
+# Ignore temporary or OS files
+.DS_Store
+Thumbs.db
+*.tmp
+*.log
+uploads/extracted/
