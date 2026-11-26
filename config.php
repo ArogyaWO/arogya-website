@@ -1,23 +1,26 @@
 <?php
-session_start();
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
 
 define('DATA_DIR', __DIR__ . '/data');
+define('SQLITE_FILE', DATA_DIR . '/arogya_database.sqlite');
 define('DATA_FILE', DATA_DIR . '/site_data.json');
 define('SUBMISSIONS_FILE', DATA_DIR . '/submissions.json');
 define('VOLUNTEERS_FILE', DATA_DIR . '/volunteers.json');
 define('UPLOADS_DIR', __DIR__ . '/uploads');
 
-if (!is_dir(DATA_DIR)) {
-    mkdir(DATA_DIR, 0777, true);
-}
-if (!is_dir(UPLOADS_DIR . '/projects')) {
-    mkdir(UPLOADS_DIR . '/projects', 0777, true);
-}
-if (!is_dir(UPLOADS_DIR . '/gallery')) {
-    mkdir(UPLOADS_DIR . '/gallery', 0777, true);
-}
-if (!is_dir(UPLOADS_DIR . '/brand')) {
-    mkdir(UPLOADS_DIR . '/brand', 0777, true);
+// Optional MySQL configuration (Configure via environment variables or edit here if using external MySQL)
+define('DB_HOST', getenv('DB_HOST') ?: '127.0.0.1');
+define('DB_PORT', getenv('DB_PORT') ?: '3306');
+define('DB_NAME', getenv('DB_NAME') ?: 'arogya_db');
+define('DB_USER', getenv('DB_USER') ?: 'root');
+define('DB_PASS', getenv('DB_PASS') !== false ? getenv('DB_PASS') : '');
+
+foreach ([DATA_DIR, UPLOADS_DIR . '/projects', UPLOADS_DIR . '/gallery', UPLOADS_DIR . '/brand'] as $dir) {
+    if (!is_dir($dir)) {
+        mkdir($dir, 0777, true);
+    }
 }
 
 function get_default_site_data() {
@@ -237,57 +240,304 @@ function get_default_site_data() {
     ];
 }
 
+/**
+ * Connect to PDO Relational SQL Database (Auto-detects MySQL or SQLite)
+ */
+function get_db(): ?PDO {
+    static $pdo = null;
+    static $attempted = false;
+    if ($attempted) {
+        return $pdo;
+    }
+    $attempted = true;
+
+    // 1. Try MySQL if explicitly requested or available without access error
+    $prefer_mysql = (getenv('DB_CONNECTION') === 'mysql');
+    if ($prefer_mysql && in_array('mysql', PDO::getAvailableDrivers())) {
+        try {
+            $dsn = sprintf('mysql:host=%s;port=%s;charset=utf8mb4', DB_HOST, DB_PORT);
+            $tmp = new PDO($dsn, DB_USER, DB_PASS, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+            $tmp->exec("CREATE DATABASE IF NOT EXISTS `" . DB_NAME . "` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+            $tmp->exec("USE `" . DB_NAME . "`");
+            $pdo = $tmp;
+            init_sql_tables($pdo, 'mysql');
+            return $pdo;
+        } catch (Throwable $e) {
+            // Fall through to SQLite
+        }
+    }
+
+    // 2. Use PDO SQLite Relational SQL Database (Zero-config, works everywhere including XAMPP & Docker)
+    if (in_array('sqlite', PDO::getAvailableDrivers())) {
+        try {
+            $pdo = new PDO('sqlite:' . SQLITE_FILE, null, null, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
+            ]);
+            init_sql_tables($pdo, 'sqlite');
+            return $pdo;
+        } catch (Throwable $e) {
+            $pdo = null;
+        }
+    }
+
+    return $pdo;
+}
+
+function get_db_engine_label(): string {
+    $pdo = get_db();
+    if (!$pdo) return 'JSON File Datastore';
+    $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+    return $driver === 'mysql' ? 'MySQL Relational Database (' . DB_NAME . ')' : 'PDO SQL Relational Database (SQLite3)';
+}
+
+function init_sql_tables(PDO $pdo, string $driver): void {
+    $pdo->exec("CREATE TABLE IF NOT EXISTS site_settings (
+        setting_key VARCHAR(100) PRIMARY KEY,
+        setting_value TEXT NOT NULL
+    )");
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS volunteers (
+        id VARCHAR(64) PRIMARY KEY,
+        full_name VARCHAR(180) NOT NULL,
+        phone VARCHAR(60) NOT NULL,
+        whatsapp VARCHAR(60),
+        email VARCHAR(180),
+        age_group VARCHAR(80),
+        district VARCHAR(120) NOT NULL,
+        address TEXT,
+        occupation VARCHAR(180),
+        membership_type VARCHAR(120),
+        availability VARCHAR(120),
+        units_json TEXT NOT NULL,
+        motivation TEXT,
+        status VARCHAR(40) NOT NULL DEFAULT 'Pending',
+        created_at VARCHAR(40) NOT NULL
+    )");
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS inquiries (
+        id VARCHAR(64) PRIMARY KEY,
+        name VARCHAR(180) NOT NULL,
+        phone VARCHAR(60) NOT NULL,
+        email VARCHAR(180),
+        interest VARCHAR(180),
+        message TEXT,
+        status VARCHAR(40) NOT NULL DEFAULT 'New',
+        created_at VARCHAR(40) NOT NULL
+    )");
+
+    // Seed initial site data into SQL if empty
+    $stmt = $pdo->prepare("SELECT setting_value FROM site_settings WHERE setting_key = 'site_data'");
+    $stmt->execute();
+    if (!$stmt->fetchColumn()) {
+        $initial = file_exists(DATA_FILE)
+            ? (json_decode(file_get_contents(DATA_FILE), true) ?: get_default_site_data())
+            : get_default_site_data();
+        $ins = $pdo->prepare("INSERT INTO site_settings (setting_key, setting_value) VALUES ('site_data', :val)");
+        $ins->execute([':val' => json_encode($initial, JSON_UNESCAPED_UNICODE)]);
+    }
+
+    // Migrate existing JSON volunteers into SQL table if table is empty
+    $vCount = (int)$pdo->query("SELECT COUNT(*) FROM volunteers")->fetchColumn();
+    if ($vCount === 0 && file_exists(VOLUNTEERS_FILE)) {
+        $existingVols = json_decode(file_get_contents(VOLUNTEERS_FILE), true);
+        if (is_array($existingVols)) {
+            foreach (array_reverse($existingVols) as $v) {
+                insert_volunteer_sql($pdo, $v);
+            }
+        }
+    }
+
+    // Migrate existing JSON inquiries into SQL table if table is empty
+    $iCount = (int)$pdo->query("SELECT COUNT(*) FROM inquiries")->fetchColumn();
+    if ($iCount === 0 && file_exists(SUBMISSIONS_FILE)) {
+        $existingSubs = json_decode(file_get_contents(SUBMISSIONS_FILE), true);
+        if (is_array($existingSubs)) {
+            foreach (array_reverse($existingSubs) as $s) {
+                insert_inquiry_sql($pdo, $s);
+            }
+        }
+    }
+}
+
+function insert_volunteer_sql(PDO $pdo, array $entry): void {
+    $stmt = $pdo->prepare("INSERT OR REPLACE INTO volunteers
+        (id, full_name, phone, whatsapp, email, age_group, district, address, occupation, membership_type, availability, units_json, motivation, status, created_at)
+        VALUES (:id, :full_name, :phone, :whatsapp, :email, :age_group, :district, :address, :occupation, :membership_type, :availability, :units_json, :motivation, :status, :created_at)");
+    if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+        $stmt = $pdo->prepare("REPLACE INTO volunteers
+            (id, full_name, phone, whatsapp, email, age_group, district, address, occupation, membership_type, availability, units_json, motivation, status, created_at)
+            VALUES (:id, :full_name, :phone, :whatsapp, :email, :age_group, :district, :address, :occupation, :membership_type, :availability, :units_json, :motivation, :status, :created_at)");
+    }
+    $stmt->execute([
+        ':id' => $entry['id'] ?? ('vol_' . time() . '_' . rand(100, 999)),
+        ':full_name' => $entry['full_name'] ?? '',
+        ':phone' => $entry['phone'] ?? '',
+        ':whatsapp' => $entry['whatsapp'] ?? '',
+        ':email' => $entry['email'] ?? '',
+        ':age_group' => $entry['age_group'] ?? '',
+        ':district' => $entry['district'] ?? '',
+        ':address' => $entry['address'] ?? '',
+        ':occupation' => $entry['occupation'] ?? '',
+        ':membership_type' => $entry['membership_type'] ?? 'Active Field Volunteer',
+        ':availability' => $entry['availability'] ?? 'Flexible',
+        ':units_json' => json_encode($entry['units'] ?? [], JSON_UNESCAPED_UNICODE),
+        ':motivation' => $entry['motivation'] ?? '',
+        ':status' => $entry['status'] ?? 'Pending',
+        ':created_at' => $entry['created_at'] ?? date('Y-m-d H:i:s')
+    ]);
+}
+
+function insert_inquiry_sql(PDO $pdo, array $entry): void {
+    $sql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+        ? "REPLACE INTO inquiries (id, name, phone, email, interest, message, status, created_at) VALUES (:id, :name, :phone, :email, :interest, :message, :status, :created_at)"
+        : "INSERT OR REPLACE INTO inquiries (id, name, phone, email, interest, message, status, created_at) VALUES (:id, :name, :phone, :email, :interest, :message, :status, :created_at)";
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute([
+        ':id' => $entry['id'] ?? ('sub_' . time() . '_' . rand(100, 999)),
+        ':name' => $entry['name'] ?? '',
+        ':phone' => $entry['phone'] ?? '',
+        ':email' => $entry['email'] ?? '',
+        ':interest' => $entry['interest'] ?? 'General Inquiry',
+        ':message' => $entry['message'] ?? '',
+        ':status' => $entry['status'] ?? 'New',
+        ':created_at' => $entry['created_at'] ?? date('Y-m-d H:i:s')
+    ]);
+}
+
 function load_site_data() {
+    $pdo = get_db();
+    if ($pdo) {
+        $stmt = $pdo->prepare("SELECT setting_value FROM site_settings WHERE setting_key = 'site_data'");
+        $stmt->execute();
+        $val = $stmt->fetchColumn();
+        if ($val) {
+            $data = json_decode($val, true);
+            if (is_array($data)) {
+                if (!isset($data['organization']['hero_title'])) {
+                    $data['organization']['hero_title'] = 'Healing Minds, Protecting Nature & Uplifting Lives.';
+                }
+                return $data;
+            }
+        }
+    }
+
     if (!file_exists(DATA_FILE)) {
         $default = get_default_site_data();
         save_site_data($default);
         return $default;
     }
-    $content = file_get_contents(DATA_FILE);
-    $data = json_decode($content, true);
-    if (!$data) {
-        $default = get_default_site_data();
-        save_site_data($default);
-        return $default;
-    }
-    if (!isset($data['organization']['hero_title'])) {
-        $data['organization']['hero_title'] = 'Healing Minds, Protecting Nature & Uplifting Lives.';
-    }
+    $data = json_decode(file_get_contents(DATA_FILE), true) ?: get_default_site_data();
     return $data;
 }
 
 function save_site_data($data) {
-    file_put_contents(DATA_FILE, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+    $json = json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
+    file_put_contents(DATA_FILE, $json);
+
+    $pdo = get_db();
+    if ($pdo) {
+        $sql = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql'
+            ? "REPLACE INTO site_settings (setting_key, setting_value) VALUES ('site_data', :val)"
+            : "INSERT OR REPLACE INTO site_settings (setting_key, setting_value) VALUES ('site_data', :val)";
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute([':val' => $json]);
+    }
 }
 
 function load_submissions() {
+    $pdo = get_db();
+    if ($pdo) {
+        $rows = $pdo->query("SELECT * FROM inquiries ORDER BY created_at DESC")->fetchAll(PDO::FETCH_ASSOC);
+        return is_array($rows) ? $rows : [];
+    }
     if (!file_exists(SUBMISSIONS_FILE)) {
-        file_put_contents(SUBMISSIONS_FILE, json_encode([], JSON_PRETTY_PRINT));
         return [];
     }
-    $data = json_decode(file_get_contents(SUBMISSIONS_FILE), true);
-    return is_array($data) ? $data : [];
+    return json_decode(file_get_contents(SUBMISSIONS_FILE), true) ?: [];
 }
 
 function save_submission($entry) {
-    $submissions = load_submissions();
+    $pdo = get_db();
+    if ($pdo) {
+        insert_inquiry_sql($pdo, $entry);
+    }
+    $submissions = file_exists(SUBMISSIONS_FILE) ? (json_decode(file_get_contents(SUBMISSIONS_FILE), true) ?: []) : [];
     array_unshift($submissions, $entry);
     file_put_contents(SUBMISSIONS_FILE, json_encode($submissions, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
 }
 
+function delete_submission_record($sub_id) {
+    $pdo = get_db();
+    if ($pdo) {
+        $stmt = $pdo->prepare("DELETE FROM inquiries WHERE id = :id");
+        $stmt->execute([':id' => $sub_id]);
+    }
+    if (file_exists(SUBMISSIONS_FILE)) {
+        $subs = json_decode(file_get_contents(SUBMISSIONS_FILE), true) ?: [];
+        $subs = array_values(array_filter($subs, fn($s) => ($s['id'] ?? '') !== $sub_id));
+        file_put_contents(SUBMISSIONS_FILE, json_encode($subs, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+    }
+}
+
 function load_volunteers() {
+    $pdo = get_db();
+    if ($pdo) {
+        $rows = $pdo->query("SELECT * FROM volunteers ORDER BY created_at DESC")->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($rows as &$r) {
+            $r['units'] = json_decode($r['units_json'] ?? '[]', true) ?: [];
+        }
+        return $rows;
+    }
     if (!file_exists(VOLUNTEERS_FILE)) {
-        file_put_contents(VOLUNTEERS_FILE, json_encode([], JSON_PRETTY_PRINT));
         return [];
     }
-    $data = json_decode(file_get_contents(VOLUNTEERS_FILE), true);
-    return is_array($data) ? $data : [];
+    return json_decode(file_get_contents(VOLUNTEERS_FILE), true) ?: [];
 }
 
 function save_volunteer($entry) {
-    $volunteers = load_volunteers();
+    $pdo = get_db();
+    if ($pdo) {
+        insert_volunteer_sql($pdo, $entry);
+    }
+    $volunteers = file_exists(VOLUNTEERS_FILE) ? (json_decode(file_get_contents(VOLUNTEERS_FILE), true) ?: []) : [];
     array_unshift($volunteers, $entry);
     file_put_contents(VOLUNTEERS_FILE, json_encode($volunteers, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+}
+
+function update_volunteer_status_record($vol_id, $status): bool {
+    $updated = false;
+    $pdo = get_db();
+    if ($pdo) {
+        $stmt = $pdo->prepare("UPDATE volunteers SET status = :status WHERE id = :id");
+        $stmt->execute([':status' => $status, ':id' => $vol_id]);
+        if ($stmt->rowCount() > 0) $updated = true;
+    }
+    if (file_exists(VOLUNTEERS_FILE)) {
+        $vols = json_decode(file_get_contents(VOLUNTEERS_FILE), true) ?: [];
+        foreach ($vols as &$v) {
+            if (($v['id'] ?? '') === $vol_id) {
+                $v['status'] = $status;
+                $updated = true;
+                break;
+            }
+        }
+        file_put_contents(VOLUNTEERS_FILE, json_encode($vols, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+    }
+    return $updated;
+}
+
+function delete_volunteer_record($vol_id): void {
+    $pdo = get_db();
+    if ($pdo) {
+        $stmt = $pdo->prepare("DELETE FROM volunteers WHERE id = :id");
+        $stmt->execute([':id' => $vol_id]);
+    }
+    if (file_exists(VOLUNTEERS_FILE)) {
+        $vols = json_decode(file_get_contents(VOLUNTEERS_FILE), true) ?: [];
+        $vols = array_values(array_filter($vols, fn($v) => ($v['id'] ?? '') !== $vol_id));
+        file_put_contents(VOLUNTEERS_FILE, json_encode($vols, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+    }
 }
 
 function is_admin() {

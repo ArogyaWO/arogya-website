@@ -357,37 +357,50 @@ if ($action === 'change_password') {
 
 if ($action === 'delete_submission') {
     $sub_id = $_POST['id'] ?? '';
-    $subs = load_submissions();
-    $subs = array_values(array_filter($subs, fn($s) => ($s['id'] ?? '') !== $sub_id));
-    file_put_contents(SUBMISSIONS_FILE, json_encode($subs, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-    json_response(true, 'Inquiry deleted.');
+    delete_submission_record($sub_id);
+    json_response(true, 'Inquiry deleted from database.');
 }
 
 if ($action === 'update_volunteer_status') {
     $vol_id = $_POST['id'] ?? '';
     $status = trim($_POST['status'] ?? 'Approved');
-    $vols = load_volunteers();
-    $found = false;
-    foreach ($vols as &$v) {
-        if (($v['id'] ?? '') === $vol_id) {
-            $v['status'] = $status;
-            $found = true;
-            break;
-        }
-    }
-    if (!$found) {
+    if (!update_volunteer_status_record($vol_id, $status)) {
         json_response(false, 'Volunteer record not found.');
     }
-    file_put_contents(VOLUNTEERS_FILE, json_encode($vols, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
     json_response(true, 'Volunteer status updated to ' . $status . '!');
 }
 
 if ($action === 'delete_volunteer') {
     $vol_id = $_POST['id'] ?? '';
-    $vols = load_volunteers();
-    $vols = array_values(array_filter($vols, fn($v) => ($v['id'] ?? '') !== $vol_id));
-    file_put_contents(VOLUNTEERS_FILE, json_encode($vols, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
-    json_response(true, 'Volunteer registration deleted.');
+    delete_volunteer_record($vol_id);
+    json_response(true, 'Volunteer registration deleted from database.');
+}
+
+if ($action === 'export_volunteers_csv') {
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="arogya_volunteers_' . date('Y-m-d') . '.csv"');
+    $out = fopen('php://output', 'w');
+    fputcsv($out, ['ID', 'Full Name', 'Phone', 'WhatsApp', 'Email', 'Age Group', 'City/District', 'Profession/Skills', 'Registration Type', 'Availability', 'Selected Units', 'Motivation', 'Status', 'Registered Date']);
+    foreach (load_volunteers() as $v) {
+        fputcsv($out, [
+            $v['id'] ?? '',
+            $v['full_name'] ?? '',
+            $v['phone'] ?? '',
+            $v['whatsapp'] ?? '',
+            $v['email'] ?? '',
+            $v['age_group'] ?? '',
+            $v['district'] ?? '',
+            $v['occupation'] ?? '',
+            $v['membership_type'] ?? '',
+            $v['availability'] ?? '',
+            implode('; ', $v['units'] ?? []),
+            $v['motivation'] ?? '',
+            $v['status'] ?? 'Pending',
+            $v['created_at'] ?? ''
+        ]);
+    }
+    fclose($out);
+    exit;
 }
 
 if ($action === 'reset_defaults') {

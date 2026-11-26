@@ -524,6 +524,9 @@ foreach ($projects as $p) {
                                 <option value="Approved">Approved / Active</option>
                                 <option value="Contacted">Contacted</option>
                             </select>
+                            <a href="api.php?action=export_volunteers_csv" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold transition shadow-sm">
+                                <i data-lucide="download" class="w-3.5 h-3.5"></i> Export CSV
+                            </a>
                         </div>
                     </div>
 
@@ -667,10 +670,27 @@ foreach ($projects as $p) {
             </div>
 
             <!-- =============================================================== -->
-            <!-- TAB 6: SECURITY & PASSWORD                                      -->
+            <!-- TAB 7: SECURITY, DATABASE & PASSWORD                            -->
             <!-- =============================================================== -->
             <div id="tab-security" class="admin-tab hidden space-y-6">
-                <div class="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm max-w-xl">
+                <div class="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm max-w-2xl">
+                    <span class="text-xs font-bold uppercase tracking-wider text-emerald-700">Backend & Database Status</span>
+                    <h2 class="font-display font-bold text-xl text-slate-900 mt-1 mb-4">Active SQL Database Engine</h2>
+                    <div class="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-4">
+                        <div class="flex items-center gap-3">
+                            <div class="w-10 h-10 rounded-xl bg-emerald-700 text-white flex items-center justify-center shrink-0">
+                                <i data-lucide="database" class="w-5 h-5"></i>
+                            </div>
+                            <div>
+                                <div class="font-bold text-sm text-slate-900"><?= htmlspecialchars(get_db_engine_label()) ?></div>
+                                <div class="text-xs text-slate-600">Tables: <code>site_settings</code>, <code>volunteers</code>, <code>inquiries</code> (+ MySQL schema in <code>database.sql</code>)</div>
+                            </div>
+                        </div>
+                        <span class="px-3 py-1 rounded-full bg-emerald-200 text-emerald-900 text-xs font-bold">Connected</span>
+                    </div>
+                </div>
+
+                <div class="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm max-w-2xl">
                     <h2 class="font-display font-bold text-xl text-slate-900 mb-4">Change Admin Password</h2>
                     <form onsubmit="changePassword(event)" class="space-y-4">
                         <div>
